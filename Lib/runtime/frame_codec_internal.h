@@ -19,6 +19,12 @@ extern "C" {
 #define RVRT_VOLT_LANE_COUNT 4U
 #define RVRT_VOLT_COMPLETE_MASK ((1U << RVRT_VOLT_LANE_COUNT) - 1U)
 
+#if !RVRT_DISABLE_INPUT_CFG4
+rvrt_cfg4_input_layout_t
+rvrt_locate_cfg4_input(const rvrt_artifact_view_t *artifact,
+                       const rvrt_artifact_input_mapping_view_t *view);
+#endif
+
 static inline rvrt_codec_status_t
 rvrt_output_frame_address(const rvrt_artifact_output_mapping_view_t *view,
                           const rvrt_frame_t *frame, uint32_t *timestep,

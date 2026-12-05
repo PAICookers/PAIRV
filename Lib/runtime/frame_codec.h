@@ -7,6 +7,23 @@
 
 #include "artifact_reader.h"
 
+#ifndef RVRT_DISABLE_INPUT_CFG4
+#define RVRT_DISABLE_INPUT_CFG4 0
+#endif
+
+#if (RVRT_DISABLE_INPUT_CFG4 != 0) && (RVRT_DISABLE_INPUT_CFG4 != 1)
+#error "RVRT_DISABLE_INPUT_CFG4 must be 0 or 1"
+#endif
+
+/** @brief Runtime-owned description of a verified offline input range. */
+typedef struct rvrt_cfg4_input_layout_s {
+    uint32_t header_high;
+    uint8_t bit_width;
+    uint8_t target_lcn;
+    uint8_t first_relative_row;
+    bool is_signed;
+} rvrt_cfg4_input_layout_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
