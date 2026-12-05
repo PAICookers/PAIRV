@@ -20,9 +20,34 @@ extern "C" {
 #define RVRT_VOLT_COMPLETE_MASK ((1U << RVRT_VOLT_LANE_COUNT) - 1U)
 
 #if !RVRT_DISABLE_INPUT_CFG4
+typedef struct rvrt_cfg4_input_plan_s {
+    /* Each entry gives the length of the prefix to write in that SRAM row. */
+    uint8_t row_words[1U << RVRT_WF_TARGET_LCN_MAX];
+    uint32_t row_count;
+    uint32_t frame_count;
+} rvrt_cfg4_input_plan_t;
+
+typedef struct rvrt_cfg4_input_cursor_s {
+    uint32_t row;
+    uint32_t word;
+    uint32_t remaining;
+} rvrt_cfg4_input_cursor_t;
+
 rvrt_cfg4_input_layout_t
 rvrt_locate_cfg4_input(const rvrt_artifact_view_t *artifact,
                        const rvrt_artifact_input_mapping_view_t *view);
+
+/* OK selects CFG4, DONE is an empty window, UNSUPPORTED selects WORK1. */
+rvrt_codec_status_t rvrt_plan_cfg4_input(const rvrt_cfg4_input_layout_t *layout,
+                                         const uint8_t *input,
+                                         uint32_t element_count,
+                                         rvrt_cfg4_input_plan_t *plan);
+
+uint32_t rvrt_encode_cfg4_input_chunk(const rvrt_cfg4_input_layout_t *layout,
+                                      const rvrt_cfg4_input_plan_t *plan,
+                                      rvrt_cfg4_input_cursor_t *cursor,
+                                      uint32_t timestep, const uint8_t *input,
+                                      rvrt_frame_t *frames, uint32_t capacity);
 #endif
 
 static inline rvrt_codec_status_t

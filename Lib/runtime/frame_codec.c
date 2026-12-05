@@ -586,6 +586,113 @@ rvrt_locate_cfg4_input(const rvrt_artifact_view_t *artifact,
     };
 }
 
+static uint32_t cfg4_next_span(const rvrt_cfg4_input_plan_t *plan,
+                               uint32_t *row, uint32_t *first_word)
+{
+    while (*row < plan->row_count && plan->row_words[*row] == 0U) {
+        ++*row;
+    }
+    if (*row == plan->row_count) {
+        return 0U;
+    }
+    *first_word = *row * FC_CFG_ROW_WORDS;
+    /* Padding one word costs the same as the next packet's header. */
+    while (*row + 1U < plan->row_count &&
+           plan->row_words[*row] >= FC_CFG_ROW_WORDS - 1U &&
+           plan->row_words[*row + 1U] != 0U) {
+        ++*row;
+    }
+    const uint32_t end = *row * FC_CFG_ROW_WORDS + plan->row_words[*row];
+    ++*row;
+    return end - *first_word;
+}
+
+rvrt_codec_status_t rvrt_plan_cfg4_input(const rvrt_cfg4_input_layout_t *layout,
+                                         const uint8_t *input,
+                                         uint32_t element_count,
+                                         rvrt_cfg4_input_plan_t *plan)
+{
+    const uint32_t lanes = FC_CFG_WORD_BITS / layout->bit_width;
+    const uint32_t row_size = FC_CFG_ROW_BITS / layout->bit_width;
+    plan->row_count = (element_count + row_size - 1U) / row_size;
+    plan->frame_count = 0U;
+    uint32_t work_count = 0U;
+    uint32_t mapped = 0U;
+    for (uint32_t row = 0U; row < plan->row_count; ++row) {
+        const uint32_t first = row * row_size;
+        mapped = element_count - first;
+        if (mapped > row_size) {
+            mapped = row_size;
+        }
+        uint32_t end = 0U;
+        for (uint32_t lane = 0U; lane < mapped; ++lane) {
+            const uint8_t raw = input[first + lane];
+            if (raw == 0U) {
+                continue;
+            }
+            uint8_t payload = 0U;
+            if (layout->bit_width < 8U &&
+                !encode_payload(raw, layout->bit_width, layout->is_signed,
+                                &payload)) {
+                return RVRT_CODEC_STATUS_BAD_VALUE;
+            }
+            ++work_count;
+            end = lane + 1U;
+        }
+        plan->row_words[row] = (uint8_t)((end + lanes - 1U) / lanes);
+    }
+    if (work_count == 0U) {
+        return RVRT_CODEC_STATUS_DONE;
+    }
+    if (plan->row_words[plan->row_count - 1U] > mapped / lanes) {
+        return RVRT_CODEC_STATUS_UNSUPPORTED;
+    }
+
+    uint32_t row = 0U;
+    uint32_t first_word = 0U;
+    uint32_t words = 0U;
+    while ((words = cfg4_next_span(plan, &row, &first_word)) != 0U) {
+        plan->frame_count += 1U + words;
+    }
+    return plan->frame_count < work_count ? RVRT_CODEC_STATUS_OK
+                                          : RVRT_CODEC_STATUS_UNSUPPORTED;
+}
+
+uint32_t rvrt_encode_cfg4_input_chunk(const rvrt_cfg4_input_layout_t *layout,
+                                      const rvrt_cfg4_input_plan_t *plan,
+                                      rvrt_cfg4_input_cursor_t *cursor,
+                                      uint32_t timestep, const uint8_t *input,
+                                      rvrt_frame_t *frames, uint32_t capacity)
+{
+    const uint32_t lanes = FC_CFG_WORD_BITS / layout->bit_width;
+    const uint32_t mask = bit_mask(layout->bit_width);
+    uint32_t count = 0U;
+    while (count < capacity) {
+        if (cursor->remaining == 0U) {
+            cursor->remaining =
+                cfg4_next_span(plan, &cursor->row, &cursor->word);
+            if (cursor->remaining == 0U) {
+                break;
+            }
+            const uint32_t row = (timestep << layout->target_lcn) +
+                                 layout->first_relative_row +
+                                 cursor->word / FC_CFG_ROW_WORDS;
+            frames[count++] =
+                (rvrt_frame_t){layout->header_high,
+                               (row << FC_CFG_ROW_OFFSET) | cursor->remaining};
+            continue;
+        }
+        uint64_t payload = 0U;
+        const uint8_t *values = input + cursor->word * lanes;
+        for (uint32_t i = 0U; i < lanes; ++i) {
+            payload |= (uint64_t)(values[i] & mask) << (i * layout->bit_width);
+        }
+        frame_from_u64(payload, &frames[count++]);
+        ++cursor->word;
+        --cursor->remaining;
+    }
+    return count;
+}
 #endif
 
 /**
