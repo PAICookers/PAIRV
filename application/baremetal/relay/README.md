@@ -73,8 +73,13 @@ Host 使用配套 `.pb` 和完整时间轴的输入。Host runtime 仓库提供
 1. Host 发送 `CONFIG_SETUP`，声明来源、8 字节配置帧数量、字序和 CRC 开关。
 2. Host 模式由 Host 发送配置 payload；静态模式由 RV 读取内置数组。
    RV 全部转发后返回 `CONFIG_ACK`，Host 校验错误码、数量和可选 CRC。
-3. ACK 成功后执行 `INIT -> COMPLETE`，再逐 timestep 执行
-   `WORK -> SYNC(1) -> 输出/COMPLETE`，收齐响应后继续下一步。
+3. ACK 成功后执行 `INIT -> COMPLETE`，再逐 timestep 发送 WORK1 或完整的 CFG4
+   输入包，随后执行 `SYNC(1) -> 输出/COMPLETE`，收齐响应后继续下一步。
+
+推理阶段的 CFG4 包由一个包头和包头低 14 位声明数量的 64 位数据字组成。Relay 按照
+应用字序接收并原样转发同一包的所有逻辑字，支持包头和包体跨多次 UART 写入。包体内
+与 SYNC 等帧头同形的位模式仍是原始数据。启动配置数量和 CRC 只统计 CONFIG_ACK
+之前的配置。
 
 ACK 只确认 RV 已完成声明数量的 NoC 转发调用及可选 CRC 校验，不包含芯片配置读回
 或模型数值验证。Host 的配置 deadline 包含传输预算和额外 `timeout`；单纯延长等待
@@ -100,9 +105,9 @@ make -C application/baremetal/relay DOWNLOAD=ilmflashxip \
   ENABLE_HOST_CONFIG=1 host-test
 ```
 
-成功时输出 `relay protocol host tests passed`。它覆盖 SETUP 字段、ACK/STATUS 编码和
-CRC 已知向量，不执行 UART 中断或 NoC 硬件访问。真实板卡还需验证启动日志、配置 ACK、
-INIT/SYNC 的 COMPLETE，以及有独立参考的模型输出；仅构建或上传成功不算推理通过。
+成功时输出 `relay protocol host tests passed`。自测覆盖 SETUP 字段、ACK/STATUS
+编码和 CRC 已知向量。实板验证包括启动日志、配置 ACK、INIT/SYNC 的 COMPLETE
+以及模型输出。
 
 ## 错误与恢复
 
@@ -110,8 +115,12 @@ INIT/SYNC 的 COMPLETE，以及有独立参考的模型输出；仅构建或上�
 | --- | --- | --- |
 | 配置字段、来源、字序或静态数量不匹配 | 配置转发前返回失败 ACK，数量和 CRC 为 0，继续等待完整 SETUP | 低层工具可修正后重发；Host session 已进入 FAULTED 时需新建 session |
 | 配置已经转发后的 CRC 错误 | 返回失败 ACK 并终止 relay | 复位恢复后，以新 session 重新配置 |
+| 推理 CFG4 包头声明零数据字 | 转发前上报 `RELAY_INVALID_FIELD` 并终止 | 复位恢复后，以新 session 重新配置 |
 | UART RX ring 溢出，或 SYNC 等待路径检测到 NoC 读取失败 | 停止接收与 NoC 中断，丢弃队列/半帧，只上报一次 STATUS 并退出 | 复位恢复后，以新 session 重新配置，不支持断点续传 |
 | 配置 ACK 或 COMPLETE 超时 | 尚不能据此判断 RV 和芯片实际进度 | 保存 UART/固件证据，检查板卡链路与启动状态，再恢复会话 |
+
+Host 在 CFG4 包体未发完时发生传输故障，应结束事务并复位恢复。Relay 仍会把随后到达的
+逻辑字按声明长度当作包体处理。
 
 NoC MMIO 访问没有软件超时保护。重新编程或仅重启 RV 不能证明 PAICORE 芯片和桥接
 状态也已复位；持续不响应时需按板卡流程检查两侧供电、时钟、复位与 NoC 链路。
