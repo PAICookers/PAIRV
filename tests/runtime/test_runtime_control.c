@@ -180,12 +180,12 @@ static int verify_manual_flow(void)
 
     const uint8_t input[] = {3U, 4U};
     rvrt_frame_t input_workspace[1];
-    if ((rvrt_transport_send_input_timestep(&session, &input_view, 0U, input,
-                                            sizeof(input), input_workspace,
-                                            1U) != RVRT_RUNTIME_OK) ||
-        (rvrt_transport_send_input_timestep(&session, &input_view, 1U, input,
-                                            sizeof(input), input_workspace,
-                                            1U) != RVRT_RUNTIME_OK) ||
+    if ((rvrt_transport_send_input_timestep(
+             &session, &input_view, NULL, 0U, input, sizeof(input),
+             input_workspace, 1U) != RVRT_RUNTIME_OK) ||
+        (rvrt_transport_send_input_timestep(
+             &session, &input_view, NULL, 1U, input, sizeof(input),
+             input_workspace, 1U) != RVRT_RUNTIME_OK) ||
         (mock_runtime_sent_count() != 5U)) {
         goto cleanup;
     }
@@ -417,9 +417,9 @@ static int verify_input_send_api(void)
     if ((init_session(&file.artifact, &session, rx_storage, 1U) != 0) ||
         (rvrt_artifact_get_input_mapping_view(
              &file.artifact, 0U, 0U, &input_view) != RVRT_ARTIFACT_OK) ||
-        (rvrt_transport_send_input_timestep(&session, &input_view, 7U, input,
-                                            sizeof(input), one_frame_workspace,
-                                            1U) != RVRT_RUNTIME_OK) ||
+        (rvrt_transport_send_input_timestep(
+             &session, &input_view, NULL, 7U, input, sizeof(input),
+             one_frame_workspace, 1U) != RVRT_RUNTIME_OK) ||
         (mock_runtime_sent_count() != 2U)) {
         goto cleanup;
     }
@@ -430,41 +430,43 @@ static int verify_input_send_api(void)
     memset(&session, 0, sizeof(session));
     if ((init_session(&file.artifact, &session, rx_storage, 1U) != 0) ||
         (rvrt_transport_send_input_timestep(
-             &session, &input_view, 7U, input, sizeof(input), large_workspace,
-             large_workspace_capacity) != RVRT_RUNTIME_OK) ||
+             &session, &input_view, NULL, 7U, input, sizeof(input),
+             large_workspace, large_workspace_capacity) != RVRT_RUNTIME_OK) ||
         (mock_runtime_sent_count() != 2U) ||
         (memcmp(mock_runtime_sent_frames(), expected, sizeof(expected)) != 0) ||
         (rvrt_transport_send_input_timestep(
-             &session, &input_view, 8U, zero_input, sizeof(zero_input),
+             &session, &input_view, NULL, 8U, zero_input, sizeof(zero_input),
              large_workspace, large_workspace_capacity) != RVRT_RUNTIME_OK) ||
         (mock_runtime_sent_count() != 2U)) {
         goto cleanup;
     }
 
     if ((rvrt_transport_send_input_timestep(
-             &session, &input_view, 0U, input, sizeof(input), large_workspace,
-             0U) != RVRT_RUNTIME_RUNTIME_ERROR) ||
+             &session, &input_view, NULL, 0U, input, sizeof(input),
+             large_workspace, 0U) != RVRT_RUNTIME_RUNTIME_ERROR) ||
         (rvrt_transport_send_input_timestep(
-             &session, &input_view, 0U, input, 0U, large_workspace,
+             &session, &input_view, NULL, 0U, input, 0U, large_workspace,
              large_workspace_capacity) != RVRT_RUNTIME_RUNTIME_ERROR) ||
         (rvrt_transport_send_input_timestep(
-             &session, NULL, 0U, input, sizeof(input), large_workspace,
+             &session, NULL, NULL, 0U, input, sizeof(input), large_workspace,
              large_workspace_capacity) != RVRT_RUNTIME_RUNTIME_ERROR) ||
         (rvrt_transport_send_input_timestep(
-             &session, &input_view, 0U, NULL, sizeof(input), large_workspace,
+             &session, &input_view, NULL, 0U, NULL, sizeof(input),
+             large_workspace,
              large_workspace_capacity) != RVRT_RUNTIME_RUNTIME_ERROR) ||
         (rvrt_transport_send_input_timestep(
-             &session, &input_view, 0U, input, sizeof(input), NULL,
+             &session, &input_view, NULL, 0U, input, sizeof(input), NULL,
              large_workspace_capacity) != RVRT_RUNTIME_RUNTIME_ERROR) ||
         (rvrt_transport_send_input_timestep(
-             NULL, &input_view, 0U, input, sizeof(input), large_workspace,
+             NULL, &input_view, NULL, 0U, input, sizeof(input), large_workspace,
              large_workspace_capacity) != RVRT_RUNTIME_RUNTIME_ERROR)) {
         goto cleanup;
     }
 
     session.rx_barrier.active = true;
     if (rvrt_transport_send_input_timestep(
-            &session, &input_view, 0U, input, sizeof(input), large_workspace,
+            &session, &input_view, NULL, 0U, input, sizeof(input),
+            large_workspace,
             large_workspace_capacity) != RVRT_RUNTIME_RUNTIME_ERROR ||
         (mock_runtime_sent_count() != 2U)) {
         goto cleanup;

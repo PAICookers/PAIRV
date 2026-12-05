@@ -52,6 +52,9 @@ typedef struct rvrt_thread_runner_s {
     size_t output_row_bytes;
     bool has_fast_data_layout;
     bool has_fast_voltage_layout;
+#if !RVRT_DISABLE_INPUT_CFG4
+    rvrt_cfg4_input_layout_t cfg4_input;
+#endif
     rvrt_runtime_sync_mode_t sync_mode;
     uint32_t completed_timesteps;
     bool opened;
