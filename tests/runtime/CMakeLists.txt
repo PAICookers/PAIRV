@@ -106,6 +106,9 @@ target_include_directories(runtime_thread_runner_test PRIVATE
   "${REPO_ROOT}/Lib/runtime/generated"
   "${REPO_ROOT}/third_party/flatbuffers/include"
 )
+target_compile_definitions(runtime_thread_runner_test PRIVATE
+  SNN_HEAD_ASSET_DIR="${REPO_ROOT}/application/baremetal/snn_head/assets"
+)
 
 enable_testing()
 add_test(NAME runtime_codec_test COMMAND runtime_codec_test)

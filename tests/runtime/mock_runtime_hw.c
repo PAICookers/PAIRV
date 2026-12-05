@@ -24,6 +24,8 @@ static bool g_in_irq;
 static rv_counter_t g_cycles;
 static void (*g_irq_handler)(void);
 static rvrt_transport_t *g_probe_session;
+static rvrt_transport_t *g_block_send_session;
+static uint32_t g_block_send_count;
 static rvrt_runtime_status_t g_nested_send_status;
 static rvrt_runtime_status_t g_nested_sync_status;
 
@@ -44,6 +46,7 @@ void mock_runtime_reset(void)
     g_cycles = 0U;
     g_irq_handler = NULL;
     g_probe_session = NULL;
+    g_block_send_session = NULL;
     g_nested_send_status = RVRT_RUNTIME_OK;
     g_nested_sync_status = RVRT_RUNTIME_OK;
 }
@@ -126,6 +129,13 @@ void mock_runtime_set_fifo_read_error(bool enabled)
 void mock_runtime_probe_rx_barrier_active(rvrt_transport_t *session)
 {
     g_probe_session = session;
+}
+
+void mock_runtime_block_send_after(rvrt_transport_t *session,
+                                   uint32_t sent_count)
+{
+    g_block_send_session = session;
+    g_block_send_count = sent_count;
 }
 
 uint32_t mock_runtime_sent_count(void) { return g_sent_count; }
@@ -212,7 +222,11 @@ void noc_fifo_write_frame_words(uint32_t high, uint32_t low)
 void noc_fifo_write_frame_words_unlocked(uint32_t high, uint32_t low)
 {
     record_sent(high, low);
-    release_control_rx(high);
+    /* Raw config and input words may look like control frames. */
+    if (g_block_send_session != NULL && g_sent_count == g_block_send_count) {
+        g_block_send_session->rx_barrier.active = true;
+        g_block_send_session = NULL;
+    }
     run_pending_irq();
 }
 
