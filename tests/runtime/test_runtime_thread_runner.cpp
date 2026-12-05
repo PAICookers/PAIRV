@@ -6,6 +6,7 @@
 #include "thread_runner.h"
 #include "transport_thread_internal.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -114,6 +115,228 @@ static bool queue_completions(uint32_t count)
     mock_runtime_queue_rx(frames.data(), count);
     return true;
 }
+
+#if !RVRT_DISABLE_INPUT_CFG4
+static bool verify_cfg4_widths()
+{
+    for (const auto width : {1U, 2U, 4U, 8U}) {
+        const rvrt_cfg4_input_layout_t layout = {
+            0x30000800U, static_cast<uint8_t>(width), 2U, 1U, true};
+        const uint32_t lanes = 64U / width;
+        std::vector<uint8_t> input(2U * lanes, 0xFFU);
+        input[1] = 0U;
+        rvrt_cfg4_input_plan_t plan;
+        if (rvrt_plan_cfg4_input(&layout, input.data(), input.size(), &plan) !=
+                RVRT_CODEC_STATUS_OK ||
+            plan.frame_count != 3U) {
+            return false;
+        }
+        // paicorelib 2.1.0 gen_config_frame4, target (0, 0, 2), row 5.
+        const uint64_t expected[] = {
+            0x3000080000014002ULL,
+            UINT64_MAX ^ (((1ULL << width) - 1U) << width), UINT64_MAX};
+        rvrt_cfg4_input_cursor_t cursor = {};
+        for (const auto word : expected) {
+            rvrt_frame_t frame;
+            if (rvrt_encode_cfg4_input_chunk(&layout, &plan, &cursor, 1U,
+                                             input.data(), &frame, 1U) != 1U ||
+                frame.high != static_cast<uint32_t>(word >> 32U) ||
+                frame.low != static_cast<uint32_t>(word)) {
+                return false;
+            }
+        }
+
+        if (width < 8U) {
+            input.back() = 0x80U;
+            if (rvrt_plan_cfg4_input(&layout, input.data(), input.size(),
+                                     &plan) != RVRT_CODEC_STATUS_BAD_VALUE) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool verify_cfg4_partial_word()
+{
+    const rvrt_cfg4_input_layout_t layout = {0x30000800U, 8U, 1U, 0U, false};
+    // Row 0 reaches word 7. The next row has only one mapped byte.
+    std::array<uint8_t, 65> input;
+    input.fill(1U);
+    rvrt_cfg4_input_plan_t plan;
+    if (rvrt_plan_cfg4_input(&layout, input.data(), input.size(), &plan) !=
+        RVRT_CODEC_STATUS_UNSUPPORTED) {
+        return false;
+    }
+    // The second row can be skipped when it contains no writes.
+    input.back() = 0U;
+    return rvrt_plan_cfg4_input(&layout, input.data(), input.size(), &plan) ==
+               RVRT_CODEC_STATUS_OK &&
+           plan.frame_count == 9U;
+}
+
+static bool rejects_cfg4_alias(const rvrt_thread_runner_t &runner)
+{
+    flatbuffers::FlatBufferBuilder builder;
+    // The second CFG1 reaches the same offline core via Y=3, copy Y=-1.
+    const auto words = builder.CreateVector<uint32_t>(
+        {0x00000800U, 3U, 0x0F7A8000U, 0x00038002U, 0x28100000U, 0x1400140AU,
+         0x00010000U, 1U, 0x00000C00U, 0x21000003U, 0x0F7A8000U, 0x00038002U,
+         0x28100000U, 0x1400140AU, 0x00010000U, 1U});
+    builder.Finish(
+        fbs::CreateConfigFrames(builder, words, fbs::WordOrder_HIGH_FIRST));
+    rvrt_artifact_view_t alias = *runner.artifact;
+    alias.config_frames =
+        flatbuffers::GetRoot<fbs::ConfigFrames>(builder.GetBufferPointer());
+    return rvrt_locate_cfg4_input(&alias, &runner.input_view).bit_width == 0U;
+}
+
+static bool verify_cfg4_runner()
+{
+    std::FILE *file =
+        std::fopen(SNN_HEAD_ASSET_DIR "/fc3/compile_artifacts.bin", "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    std::rewind(file);
+    if (size <= 0) {
+        std::fclose(file);
+        return false;
+    }
+    std::vector<uint64_t> storage((static_cast<size_t>(size) + 7U) / 8U);
+    const size_t got = std::fread(storage.data(), 1U, size, file);
+    std::fclose(file);
+    if (got != static_cast<size_t>(size)) {
+        return false;
+    }
+
+    mock_runtime_reset();
+    rvrt_frame_t workspace[1] = {};
+    rvrt_runtime_session_t session = {};
+    rvrt_thread_runner_t runner = {};
+    const rvrt_runtime_session_open_config_t session_config = {
+        reinterpret_cast<const uint8_t *>(storage.data()), got, workspace, 1U};
+    if (rvrt_runtime_session_open(&session, &session_config) !=
+            RVRT_RUNTIME_OK ||
+        rvrt_runtime_session_configure(&session) != RVRT_RUNTIME_OK) {
+        return false;
+    }
+    rvrt_artifact_output_mapping_view_t output_view = {};
+    if (rvrt_artifact_get_output_mapping_view(
+            &session.artifact, 0U, 0U, &output_view) != RVRT_ARTIFACT_OK) {
+        return false;
+    }
+    constexpr uint32_t timesteps = 8U;
+    constexpr uint32_t elements = 1536U;
+    std::vector<rvrt_voltage_decode_state_t> voltage(timesteps *
+                                                     output_view.element_count);
+    const rvrt_thread_runner_open_config_t runner_config = {
+        &session,
+        0U,
+        0U,
+        0U,
+        voltage.data(),
+        static_cast<uint32_t>(voltage.size()),
+        10U};
+    if (rvrt_thread_runner_open(&runner, &runner_config) != RVRT_RUNTIME_OK ||
+        runner.runtime.timesteps != timesteps ||
+        runner.input_row_bytes != elements || !rejects_cfg4_alias(runner)) {
+        return false;
+    }
+
+    std::vector<uint8_t> input(timesteps * elements);
+    std::vector<int32_t> output(voltage.size());
+    constexpr uint64_t sync = 0xC000080000000001ULL;
+    std::vector<uint64_t> expected_words = {0xD000080000000000ULL};
+    const auto fill_row = [&](uint32_t step, uint32_t offset, uint32_t count) {
+        std::fill_n(input.begin() + step * elements + offset, count, 0xC1U);
+    };
+    const auto packet = [&](uint32_t row, uint32_t words) {
+        expected_words.push_back(0x3000080000000000ULL |
+                                 (static_cast<uint64_t>(row) << 14U) | words);
+    };
+    const auto payload = [&](uint32_t words) {
+        expected_words.insert(expected_words.end(), words,
+                              0xC1C1C1C1C1C1C1C1ULL);
+    };
+    fill_row(0U, 0U, 72U);
+    packet(0U, 9U);
+    payload(9U);
+    expected_words.push_back(sync);
+
+    fill_row(1U, 0U, 56U);
+    fill_row(1U, 64U, 8U);
+    packet(32U, 9U);
+    payload(7U);
+    expected_words.push_back(0U);
+    payload(1U);
+    expected_words.push_back(sync);
+
+    fill_row(2U, 0U, 48U);
+    fill_row(2U, 64U, 8U);
+    packet(64U, 6U);
+    payload(6U);
+    packet(65U, 1U);
+    payload(1U);
+    expected_words.push_back(sync);
+
+    fill_row(3U, 0U, 2U);
+    // Two WORK1 words tie the one-header, one-payload CFG4 alternative.
+    expected_words.push_back(0x8000080000C000C1ULL);
+    expected_words.push_back(0x8000080000C008C1ULL);
+    expected_words.insert(expected_words.end(), 4U, sync);
+
+    fill_row(7U, 0U, elements);
+    packet(224U, 192U);
+    payload(192U);
+    expected_words.push_back(sync);
+
+    const uint32_t tail = runner.runtime.completion_sync_timestep;
+    if (tail > timesteps) {
+        expected_words.push_back(sync - 1U + tail - timesteps);
+    }
+    mock_runtime_clear_sent();
+    queue_completions(1U + timesteps + (tail > timesteps ? 1U : 0U));
+    if (rvrt_thread_runner_run_sample(
+            &runner, input.data(), input.size(), 0U, output.data(),
+            output.size() * sizeof(int32_t), 0U) != RVRT_RUNTIME_OK ||
+        mock_runtime_sent_count() != expected_words.size()) {
+        return false;
+    }
+    const auto *sent = mock_runtime_sent_frames();
+    for (uint32_t i = 0U; i < expected_words.size(); ++i) {
+        const uint64_t word =
+            (static_cast<uint64_t>(sent[i].high) << 32U) | sent[i].low;
+        if (word != expected_words[i]) {
+            std::fprintf(stderr, "CFG4 runner frame %u differs\n", i);
+            return false;
+        }
+    }
+#if RVRT_ENABLE_STATS
+    rvrt_runtime_stats_t stats = {};
+    if (rvrt_thread_runner_get_stats(&runner, &stats) != RVRT_RUNTIME_OK ||
+        stats.input_frames != 224U || stats.input_encode_cycles == 0U ||
+        stats.input_submit_cycles == 0U) {
+        return false;
+    }
+#endif
+
+    mock_runtime_clear_sent();
+    // Block the next chunk after INIT and the first CFG4 header.
+    mock_runtime_block_send_after(&session.transport, 2U);
+    queue_completions(1U);
+    const rvrt_runtime_status_t fault = rvrt_thread_runner_run_sample(
+        &runner, input.data(), input.size(), 0U, output.data(),
+        output.size() * sizeof(int32_t), 0U);
+    session.transport.rx_barrier.active = false;
+    return fault == RVRT_RUNTIME_RUNTIME_ERROR && session.faulted &&
+           session.transport.faulted && mock_runtime_sent_count() == 2U &&
+           rvrt_thread_runner_close(&runner) == RVRT_RUNTIME_OK &&
+           rvrt_runtime_session_close(&session) == RVRT_RUNTIME_OK;
+}
+#endif
 
 /* Run the same two-timestep sample through cached and generic layouts. This
  * verifies dispatch and lane state without measuring the mock clock. */
@@ -445,6 +668,15 @@ int main()
             "fast VOLTAGE differs from generic decoder")) {
         return 1;
     }
+#if !RVRT_DISABLE_INPUT_CFG4
+    if (!expect(verify_cfg4_widths(), "CFG4 signed payload widths differ") ||
+        !expect(verify_cfg4_partial_word(),
+                "CFG4 partial word eligibility differs") ||
+        !expect(verify_cfg4_runner(),
+                "CFG4 runner wire stream or fault handling differs")) {
+        return 1;
+    }
+#endif
     std::puts("thread runner tests passed");
     return 0;
 }

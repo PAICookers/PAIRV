@@ -137,6 +137,24 @@ runtime schedule、local `sync_mode`、完成步数和 decode state。先关闭�
 session。共享 session 只复用 config、IRQ owner、RX storage 和 transport statistics，
 不会把一个 runner 的时间线复制给另一个 runner。
 
+### 离线 DATA 输入编码
+
+嵌入式 ThreadRunner 默认逐时间步自动选择 WORK1 或 CFG4
+（`RVRT_DISABLE_INPUT_CFG4=0`）。用 `RVRT_DISABLE_INPUT_CFG4=1` 构建可固定
+使用稀疏 WORK1，作为回归测试和测速基准。切换宏时重建整个应用和 runtime，
+保持各编译单元的宏一致。
+
+自动选择先验证产物的有效 CFG1 和物理映射，支持本地离线核的单播、零 skew、
+行对齐的连续 1/2/4/8 位 DATA。每个时间步比较非零 WORK1 字数与 CFG4 包头
+及包体的总字数，只有 CFG4 更少才使用它。CFG4 从行低字开始，直接写入
+包体覆盖的本步映射值，包括零值。连续段之间至多补一个完整零字来省下一个
+包头，补写范围限于本步映射的完整字。全零步直接进入 SYNC。
+
+每步沿用 caller-owned frame buffer 分块提交和既有 SYNC/COMPLETE。CFG4
+已经部分提交后的错误锁存 session 故障，按硬件恢复流程重建 session。
+`input_frames` 按提交到 NoC 的 64 位字计数，涵盖 CFG4 包头和包体。
+`input_encode_cycles` 包含逐步选择与编码，`input_submit_cycles` 记录提交。
+
 ### Profiling 与统计
 
 需要每次 INIT/SYNC 往返周期时，调用

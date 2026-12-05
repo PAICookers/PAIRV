@@ -22,6 +22,8 @@ void mock_runtime_set_irq_on_enable(bool enabled);
 void mock_runtime_set_irq_on_disable(bool enabled);
 void mock_runtime_set_fifo_read_error(bool enabled);
 void mock_runtime_probe_rx_barrier_active(rvrt_transport_t *session);
+void mock_runtime_block_send_after(rvrt_transport_t *session,
+                                   uint32_t sent_count);
 
 uint32_t mock_runtime_sent_count(void);
 const rvrt_frame_t *mock_runtime_sent_frames(void);

@@ -275,6 +275,8 @@ static void uart_write_frame(uint32_t high, uint32_t low)
     }
 }
 
+static bool is_cfg4_header(uint32_t high) { return (high >> 28U) == 0x3U; }
+
 static bool is_sync_frame(uint32_t high)
 {
     return ((high >> 28) & 0xFU) == 0xCU;
@@ -381,6 +383,7 @@ int main(void)
 {
     uint8_t frame_bytes[RELAY_FRAME_BYTES];
     uint32_t frame_byte_index = 0U;
+    uint32_t cfg4_payload_remaining = 0U;
 
 #if RV_DEBUG_ENABLE_LOGGING
     rv_debug_set_level(RV_DEBUG_INFO);
@@ -439,7 +442,20 @@ int main(void)
             continue;
         }
 
-        const bool sync = is_sync_frame(high);
+        bool sync = false;
+        /* CFG4 payload words have no frame type, including the last word. */
+        if (cfg4_payload_remaining != 0U) {
+            --cfg4_payload_remaining;
+        } else if (is_cfg4_header(high)) {
+            cfg4_payload_remaining = low & 0x3FFFU;
+            if (cfg4_payload_remaining == 0U) {
+                stop_relay();
+                send_relay_status(RELAY_INVALID_FIELD, 0U, true);
+                continue;
+            }
+        } else {
+            sync = is_sync_frame(high);
+        }
 
         if (sync) {
             g_relay.timestep_finished = 0U;

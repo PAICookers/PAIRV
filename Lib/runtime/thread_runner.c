@@ -231,6 +231,10 @@ rvrt_thread_runner_open(rvrt_thread_runner_t *runner,
         memset(runner, 0, sizeof(*runner));
         return RVRT_RUNTIME_RUNTIME_ERROR;
     }
+#if !RVRT_DISABLE_INPUT_CFG4
+    runner->cfg4_input =
+        rvrt_locate_cfg4_input(runner->artifact, &runner->input_view);
+#endif
     runner->opened = true;
     runner->session->runner_count++;
     return RVRT_RUNTIME_OK;
@@ -372,8 +376,12 @@ rvrt_runtime_status_t rvrt_thread_runner_run_sample_profiled(
          ++timestep) {
         const uint8_t *const input_row =
             input + (size_t)timestep * effective_input_stride;
+        const rvrt_cfg4_input_layout_t *layout = NULL;
+#if !RVRT_DISABLE_INPUT_CFG4
+        layout = &runner->cfg4_input;
+#endif
         status = rvrt_transport_send_input_timestep(
-            &runner->session->transport, &runner->input_view, timestep,
+            &runner->session->transport, &runner->input_view, layout, timestep,
             input_row, runner->input_row_bytes,
             runner->session->transport.rx_frames,
             runner->encode_frame_capacity);

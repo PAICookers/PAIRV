@@ -424,6 +424,277 @@ rvrt_encode_input_chunk(const rvrt_artifact_input_mapping_view_t *view,
     return RVRT_CODEC_STATUS_DONE;
 }
 
+#if !RVRT_DISABLE_INPUT_CFG4
+
+#define FC_HDR_CFG4 3U
+#define FC_CFG_ROW_OFFSET 14U
+#define FC_CFG_PACKAGE_COUNT_MASK 0x3FFFU
+#define FC_CFG_COPY_MASK 0x3FFFFU
+#define FC_CFG_ROW_WORDS 8U
+#define FC_CFG_WORD_BITS 64U
+#define FC_CFG_ROW_BITS (FC_CFG_ROW_WORDS * FC_CFG_WORD_BITS)
+
+static int32_t cfg_route_component(uint64_t header, uint32_t offset)
+{
+    const uint32_t field = (uint32_t)(header >> offset) & FC_SIGN6_MASK;
+    const int32_t magnitude = (int32_t)(field & (FC_SIGN6_BIT - 1U));
+    return (field & FC_SIGN6_BIT) != 0U ? -magnitude : magnitude;
+}
+
+static void intersect_cfg_copies(int32_t displacement, int32_t copies,
+                                 int32_t *lower, int32_t *upper)
+{
+    const int32_t first = displacement - (copies > 0 ? copies : 0);
+    const int32_t last = displacement - (copies < 0 ? copies : 0);
+    if (first > *lower) {
+        *lower = first;
+    }
+    if (last < *upper) {
+        *upper = last;
+    }
+}
+
+/* A diagonal copy shifts both coordinates. Intersect its range with
+ * the diagonal offsets that can reach each coordinate through X/Y copies. */
+static bool cfg_can_reach(uint64_t header, int32_t target_x, int32_t target_y)
+{
+    const int32_t diagonal = cfg_route_component(header, FC_DST_XY_OFF);
+    const int32_t copy_diagonal = cfg_route_component(header, FC_COPY_XY_OFF);
+    int32_t lower = copy_diagonal < 0 ? copy_diagonal : 0;
+    int32_t upper = copy_diagonal > 0 ? copy_diagonal : 0;
+    intersect_cfg_copies(
+        target_x - diagonal - cfg_route_component(header, FC_DST_X_OFF),
+        cfg_route_component(header, FC_COPY_X_OFF), &lower, &upper);
+    intersect_cfg_copies(
+        target_y - diagonal - cfg_route_component(header, FC_DST_Y_OFF),
+        cfg_route_component(header, FC_COPY_Y_OFF), &lower, &upper);
+    return lower <= upper;
+}
+
+static bool cfg4_has_offline_core(const rvrt_artifact_view_t *artifact,
+                                  const rvrt_artifact_input_entry_t *first,
+                                  uint32_t route_high, uint32_t bit_width,
+                                  bool is_signed)
+{
+    uint32_t count = 0U;
+    if (rvrt_artifact_config_word_count(artifact, &count) != RVRT_ARTIFACT_OK ||
+        count % 2U != 0U) {
+        return false;
+    }
+    count /= 2U;
+    bool found = false;
+    for (uint32_t i = 0U; i < count;) {
+        uint32_t high = 0U;
+        uint32_t low = 0U;
+        if (rvrt_artifact_config_frame_words(artifact, i++, &high, &low) !=
+            RVRT_ARTIFACT_OK) {
+            return false;
+        }
+        const uint32_t kind = high >> (FC_HDR_OFF - FC_WORD_BITS);
+        const uint32_t payload_count = low & FC_CFG_PACKAGE_COUNT_MASK;
+        if (kind > FC_HDR_CFG4 || payload_count == 0U ||
+            payload_count > count - i) {
+            return false;
+        }
+        const uint64_t header = ((uint64_t)high << FC_WORD_BITS) | low;
+        if (kind == 0U &&
+            cfg_can_reach(header, first->core_offset.x, first->core_offset.y)) {
+            /* Only a unique complete offline CORE write proves a layout. */
+            if (found || high != route_high || low != 3U ||
+                rvrt_artifact_config_frame_words(artifact, i, &high, &low) !=
+                    RVRT_ARTIFACT_OK) {
+                return false;
+            }
+            const uint64_t core = ((uint64_t)high << FC_WORD_BITS) | low;
+            const uint32_t width = 1U << ((core >> 57U) & 3U);
+            const bool sign = ((core >> 59U) & 1U) != 0U;
+            const uint32_t lcn = (uint32_t)(core >> 47U) & 0xFU;
+            const uint32_t skew = (uint32_t)(core >> 27U) & 0xFFFFU;
+            if (width != bit_width || sign != is_signed ||
+                lcn != first->target_lcn || skew != 0U) {
+                return false;
+            }
+            found = true;
+        }
+        i += payload_count;
+    }
+    return found;
+}
+
+rvrt_cfg4_input_layout_t
+rvrt_locate_cfg4_input(const rvrt_artifact_view_t *artifact,
+                       const rvrt_artifact_input_mapping_view_t *view)
+{
+    const rvrt_cfg4_input_layout_t unsupported = {0};
+    rvrt_artifact_input_entry_t first = {0};
+    uint32_t width = 0U;
+    bool is_signed = false;
+    uint64_t route = 0U;
+    if (view->entry_count != view->element_count ||
+        rvrt_artifact_input_mapping_entry(view, 0U, &first) !=
+            RVRT_ARTIFACT_OK ||
+        !dtype_bits(first.dtype, &width, &is_signed) ||
+        width != view->bit_width || first.target_lcn > RVRT_WF_TARGET_LCN_MAX) {
+        return unsupported;
+    }
+
+    /* shortcut: CPU-local unicast and a row-aligned input range, extend when
+     * additional routes or unaligned mappings have a verified write range. */
+    const uint32_t timestep_bits = FC_CFG_ROW_BITS << first.target_lcn;
+    const uint32_t first_bit = first.tick_relative * FC_CFG_ROW_BITS;
+    if (first.core_offset.xy != 0 || first.core_offset.x < 0 ||
+        first.core_offset.x > 8 || first.core_offset.y < 2 ||
+        first.core_offset.y > 8 || first.addr_axon != 0U ||
+        first.tick_relative >= (1U << first.target_lcn) ||
+        view->entry_count > (timestep_bits - first_bit) / width ||
+        frame_dest(0U, &first.core_offset, &first.copy_count, &route) !=
+            RVRT_CODEC_STATUS_OK ||
+        ((route >> FC_COPY_Y_OFF) & FC_CFG_COPY_MASK) != 0U) {
+        return unsupported;
+    }
+
+    const uint32_t route_high = (uint32_t)(route >> FC_WORD_BITS);
+    if (!cfg4_has_offline_core(artifact, &first, route_high, width,
+                               is_signed)) {
+        return unsupported;
+    }
+    for (uint32_t index = 0U; index < view->entry_count; ++index) {
+        rvrt_artifact_input_entry_t entry = {0};
+        const uint32_t bit = first_bit + index * width;
+        if (rvrt_artifact_input_mapping_entry(view, index, &entry) !=
+                RVRT_ARTIFACT_OK ||
+            entry.elem_idx != index || entry.dtype != first.dtype ||
+            entry.target_lcn != first.target_lcn ||
+            entry.tick_relative != bit / FC_CFG_ROW_BITS ||
+            entry.addr_axon != bit % FC_CFG_ROW_BITS ||
+            entry.core_offset.xy != first.core_offset.xy ||
+            entry.core_offset.x != first.core_offset.x ||
+            entry.core_offset.y != first.core_offset.y ||
+            entry.copy_count.xy != 0 || entry.copy_count.x != 0 ||
+            entry.copy_count.y != 0) {
+            return unsupported;
+        }
+    }
+
+    return (rvrt_cfg4_input_layout_t){
+        .header_high =
+            (FC_HDR_CFG4 << (FC_HDR_OFF - FC_WORD_BITS)) | route_high,
+        .bit_width = (uint8_t)width,
+        .target_lcn = (uint8_t)first.target_lcn,
+        .first_relative_row = (uint8_t)first.tick_relative,
+        .is_signed = is_signed,
+    };
+}
+
+static uint32_t cfg4_next_span(const rvrt_cfg4_input_plan_t *plan,
+                               uint32_t *row, uint32_t *first_word)
+{
+    while (*row < plan->row_count && plan->row_words[*row] == 0U) {
+        ++*row;
+    }
+    if (*row == plan->row_count) {
+        return 0U;
+    }
+    *first_word = *row * FC_CFG_ROW_WORDS;
+    /* Padding one word costs the same as the next packet's header. */
+    while (*row + 1U < plan->row_count &&
+           plan->row_words[*row] >= FC_CFG_ROW_WORDS - 1U &&
+           plan->row_words[*row + 1U] != 0U) {
+        ++*row;
+    }
+    const uint32_t end = *row * FC_CFG_ROW_WORDS + plan->row_words[*row];
+    ++*row;
+    return end - *first_word;
+}
+
+rvrt_codec_status_t rvrt_plan_cfg4_input(const rvrt_cfg4_input_layout_t *layout,
+                                         const uint8_t *input,
+                                         uint32_t element_count,
+                                         rvrt_cfg4_input_plan_t *plan)
+{
+    const uint32_t lanes = FC_CFG_WORD_BITS / layout->bit_width;
+    const uint32_t row_size = FC_CFG_ROW_BITS / layout->bit_width;
+    plan->row_count = (element_count + row_size - 1U) / row_size;
+    plan->frame_count = 0U;
+    uint32_t work_count = 0U;
+    uint32_t mapped = 0U;
+    for (uint32_t row = 0U; row < plan->row_count; ++row) {
+        const uint32_t first = row * row_size;
+        mapped = element_count - first;
+        if (mapped > row_size) {
+            mapped = row_size;
+        }
+        uint32_t end = 0U;
+        for (uint32_t lane = 0U; lane < mapped; ++lane) {
+            const uint8_t raw = input[first + lane];
+            if (raw == 0U) {
+                continue;
+            }
+            uint8_t payload = 0U;
+            if (layout->bit_width < 8U &&
+                !encode_payload(raw, layout->bit_width, layout->is_signed,
+                                &payload)) {
+                return RVRT_CODEC_STATUS_BAD_VALUE;
+            }
+            ++work_count;
+            end = lane + 1U;
+        }
+        plan->row_words[row] = (uint8_t)((end + lanes - 1U) / lanes);
+    }
+    if (work_count == 0U) {
+        return RVRT_CODEC_STATUS_DONE;
+    }
+    if (plan->row_words[plan->row_count - 1U] > mapped / lanes) {
+        return RVRT_CODEC_STATUS_UNSUPPORTED;
+    }
+
+    uint32_t row = 0U;
+    uint32_t first_word = 0U;
+    uint32_t words = 0U;
+    while ((words = cfg4_next_span(plan, &row, &first_word)) != 0U) {
+        plan->frame_count += 1U + words;
+    }
+    return plan->frame_count < work_count ? RVRT_CODEC_STATUS_OK
+                                          : RVRT_CODEC_STATUS_UNSUPPORTED;
+}
+
+uint32_t rvrt_encode_cfg4_input_chunk(const rvrt_cfg4_input_layout_t *layout,
+                                      const rvrt_cfg4_input_plan_t *plan,
+                                      rvrt_cfg4_input_cursor_t *cursor,
+                                      uint32_t timestep, const uint8_t *input,
+                                      rvrt_frame_t *frames, uint32_t capacity)
+{
+    const uint32_t lanes = FC_CFG_WORD_BITS / layout->bit_width;
+    const uint32_t mask = bit_mask(layout->bit_width);
+    uint32_t count = 0U;
+    while (count < capacity) {
+        if (cursor->remaining == 0U) {
+            cursor->remaining =
+                cfg4_next_span(plan, &cursor->row, &cursor->word);
+            if (cursor->remaining == 0U) {
+                break;
+            }
+            const uint32_t row = (timestep << layout->target_lcn) +
+                                 layout->first_relative_row +
+                                 cursor->word / FC_CFG_ROW_WORDS;
+            frames[count++] =
+                (rvrt_frame_t){layout->header_high,
+                               (row << FC_CFG_ROW_OFFSET) | cursor->remaining};
+            continue;
+        }
+        uint64_t payload = 0U;
+        const uint8_t *values = input + cursor->word * lanes;
+        for (uint32_t i = 0U; i < lanes; ++i) {
+            payload |= (uint64_t)(values[i] & mask) << (i * layout->bit_width);
+        }
+        frame_from_u64(payload, &frames[count++]);
+        ++cursor->word;
+        --cursor->remaining;
+    }
+    return count;
+}
+#endif
+
 /**
  * @brief Decode one DATA frame into normalized application-timestep storage.
  *

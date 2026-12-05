@@ -107,8 +107,7 @@ typedef struct rvrt_transport_stats_s {
     uint32_t sent_frames;
     /** Static configuration frames submitted during deployment. */
     uint32_t config_frames;
-    /** Input work frames submitted by
-     * rvrt_transport_send_input_timestep(). */
+    /** Submitted input words, including CFG4 headers and payloads. */
     uint32_t input_frames;
     /** Raw frames received across reset, sync, and failed barriers. */
     uint32_t rx_frames;
@@ -126,7 +125,7 @@ typedef struct rvrt_transport_stats_s {
     rv_counter_t sync_wait_cycles;
     /** Cycles in config lookup and static frame submission. */
     rv_counter_t config_submit_cycles;
-    /** Cycles spent encoding mapped input chunks. */
+    /** Cycles spent selecting the input encoding and encoding mapped input. */
     rv_counter_t input_encode_cycles;
     /** Cycles spent submitting encoded input chunks to NoC. */
     rv_counter_t input_submit_cycles;
